@@ -994,6 +994,15 @@
   var panDrag = null;        // { id, x, y, panX, panY } while dragging in hand mode
 
   /* ---------------------------------------------------------- storage */
+  // Small preferences (palette, last page) stay in localStorage.
+  // Big data (custom line-art pages and saved colouring progress) lives in
+  // IndexedDB, which has room for many 2048px pages instead of the ~5MB
+  // localStorage quota. If IndexedDB is unavailable we fall back to
+  // localStorage so the app still works where it can.
+  var DB_NAME = "melody-coloring-db";
+  var DB_VER = 1;
+  var dbPromise = null;
+
   function lsGet(key, fallback) {
     try {
       var v = localStorage.getItem(key);
@@ -1009,6 +1018,163 @@
   }
   function lsDel(key) {
     try { localStorage.removeItem(key); } catch (e) {}
+  }
+
+  function getDB() {
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise(function (resolve) {
+      if (!window.indexedDB) { resolve(null); return; }
+      var req;
+      try { req = window.indexedDB.open(DB_NAME, DB_VER); }
+      catch (e) { resolve(null); return; }
+      req.onupgradeneeded = function () {
+        var db = req.result;
+        try {
+          if (!db.objectStoreNames.contains("pages")) db.createObjectStore("pages");
+          if (!db.objectStoreNames.contains("progress")) db.createObjectStore("progress");
+        } catch (e) {}
+      };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { resolve(null); };
+      req.onblocked = function () { resolve(null); };
+    });
+    return dbPromise;
+  }
+
+  function idbGet(store, key) {
+    return getDB().then(function (db) {
+      if (!db) return null;
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction(store, "readonly");
+          var req = tx.objectStore(store).get(key);
+          req.onsuccess = function () { resolve(req.result === undefined ? null : req.result); };
+          req.onerror = function () { resolve(null); };
+          tx.onabort = function () { resolve(null); };
+        } catch (e) { resolve(null); }
+      });
+    });
+  }
+
+  function idbPut(store, key, value) {
+    return getDB().then(function (db) {
+      if (!db) return false;
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction(store, "readwrite");
+          tx.objectStore(store).put(value, key);
+          tx.oncomplete = function () { resolve(true); };
+          tx.onerror = function () { resolve(false); };
+          tx.onabort = function () { resolve(false); };
+        } catch (e) { resolve(false); }
+      });
+    });
+  }
+
+  function idbDel(store, key) {
+    return getDB().then(function (db) {
+      if (!db) return false;
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction(store, "readwrite");
+          tx.objectStore(store).delete(key);
+          tx.oncomplete = function () { resolve(true); };
+          tx.onerror = function () { resolve(false); };
+          tx.onabort = function () { resolve(false); };
+        } catch (e) { resolve(false); }
+      });
+    });
+  }
+
+  // Move anything the previous version saved in localStorage into IndexedDB,
+  // then clear those big localStorage entries so the quota is freed.
+  function migrateLegacyStorage() {
+    return getDB().then(function (db) {
+      if (!db) return;
+      var keys = [];
+      try {
+        for (var i = 0; i < localStorage.length; i++) {
+          var k = localStorage.key(i);
+          if (k) keys.push(k);
+        }
+      } catch (e) { return; }
+      var jobs = [];
+      keys.forEach(function (k) {
+        if (k.indexOf("custom_page_") === 0) {
+          var raw = lsGet(k, "");
+          if (!raw) { lsDel(k); return; }
+          var obj = null;
+          try { obj = JSON.parse(raw); } catch (e) {}
+          if (!obj || !obj.src) { lsDel(k); return; }
+          var id = (obj.id && String(obj.id)) || k.slice("custom_page_".length);
+          jobs.push(idbGet("pages", id).then(function (existing) {
+            if (existing) { lsDel(k); return true; }
+            return idbPut("pages", id, obj).then(function (ok) { if (ok) lsDel(k); return ok; });
+          }));
+        } else if (k.indexOf("coloring_page_") === 0) {
+          var url = lsGet(k, "");
+          if (!url) { lsDel(k); return; }
+          var pid = k.slice("coloring_page_".length);
+          jobs.push(idbGet("progress", pid).then(function (existing) {
+            if (existing) { lsDel(k); return true; }
+            return idbPut("progress", pid, url).then(function (ok) { if (ok) lsDel(k); return ok; });
+          }));
+        }
+      });
+      return Promise.all(jobs);
+    });
+  }
+
+  function saveProgressData(pageId, url) {
+    return idbPut("progress", pageId, url).then(function (ok) {
+      if (ok) { lsDel("coloring_page_" + pageId); return true; }
+      return lsSet("coloring_page_" + pageId, url, true);
+    });
+  }
+
+  function getProgressData(pageId) {
+    var key = "coloring_page_" + pageId;
+    return idbGet("progress", pageId).then(function (v) {
+      if (v) return v;
+      var old = lsGet(key, "");
+      if (old) {
+        idbPut("progress", pageId, old).then(function (ok) { if (ok) lsDel(key); });
+        return old;
+      }
+      return "";
+    });
+  }
+
+  function saveCustomPageData(obj) {
+    return idbPut("pages", obj.id, obj).then(function (ok) {
+      if (ok) { lsDel("custom_page_" + obj.id); return true; }
+      return lsSet("custom_page_" + obj.id, JSON.stringify(obj), true);
+    });
+  }
+
+  function deleteCustomPageData(id) {
+    lsDel("custom_page_" + id);
+    lsDel("coloring_page_" + id);
+    return Promise.all([idbDel("pages", id), idbDel("progress", id)]);
+  }
+
+  function readCustomIndex() {
+    try {
+      var ids = JSON.parse(lsGet("custom_pages_index", "[]"));
+      return Array.isArray(ids) ? ids : [];
+    } catch (e) { return []; }
+  }
+  function writeCustomIndex(ids) {
+    lsSet("custom_pages_index", JSON.stringify(ids), true);
+  }
+
+  function encodeImage(canvas, quality) {
+    var url = "";
+    try { url = canvas.toDataURL("image/webp", quality); } catch (e) { url = ""; }
+    if (!url || url.indexOf("data:image/webp") !== 0) {
+      try { url = canvas.toDataURL("image/png"); } catch (e2) { url = ""; }
+    }
+    return url;
   }
 
   /* ------------------------------------------------------------ toast */
@@ -1059,12 +1225,7 @@
 
   /* ---------------------------------------------------------- history */
   function snapshot() {
-    var url = "";
-    try { url = colorCanvas.toDataURL("image/webp", 0.92); } catch (e) { url = ""; }
-    if (!url || url.indexOf("data:image/webp") !== 0) {
-      try { url = colorCanvas.toDataURL("image/png"); } catch (e2) { url = ""; }
-    }
-    return url;
+    return encodeImage(colorCanvas, 0.92);
   }
 
   function pushHistory(url) {
@@ -1073,22 +1234,27 @@
     while (history.length > MAX_HISTORY) history.shift();
   }
 
-  // Store the progress. If the full size picture is too big for the device's
-  // storage, keep a smaller copy so the drawing is never lost entirely.
+  // Store the progress in IndexedDB (falling back to localStorage). If even
+  // that fails, keep a smaller copy so the drawing is never lost entirely.
   function storeProgress(url) {
-    if (!current || !url) return;
-    var key = "coloring_page_" + current.id;
-    if (lsSet(key, url, true)) return;
-    try {
-      var small = document.createElement("canvas");
-      small.width = 640;
-      small.height = 640;
-      var sc = small.getContext("2d");
-      sc.drawImage(colorCanvas, 0, 0, 640, 640);
-      var tiny = small.toDataURL("image/webp", 0.8);
-      if (!tiny || tiny.indexOf("data:image/webp") !== 0) tiny = small.toDataURL("image/png");
-      if (!lsSet(key, tiny, true)) toast("저장 공간이 부족해요");
-    } catch (e) { toast("저장 공간이 부족해요"); }
+    if (!current || !url) return Promise.resolve(false);
+    var pageId = current.id;
+    return saveProgressData(pageId, url).then(function (ok) {
+      if (ok) return true;
+      try {
+        var small = document.createElement("canvas");
+        small.width = 640;
+        small.height = 640;
+        var sc = small.getContext("2d");
+        sc.drawImage(colorCanvas, 0, 0, 640, 640);
+        var tiny = encodeImage(small, 0.8);
+        if (!tiny) { toast("저장 공간이 부족해요"); return false; }
+        return saveProgressData(pageId, tiny).then(function (ok2) {
+          if (!ok2) toast("저장 공간이 부족해요");
+          return ok2;
+        });
+      } catch (e) { toast("저장 공간이 부족해요"); return false; }
+    });
   }
 
   function commit() {
@@ -1666,8 +1832,9 @@
     if (history.length < 2) return;
     history.pop();
     var url = history[history.length - 1];
+    var pageId = current && current.id;
     paintColorFromURL(url).then(function () {
-      if (current) lsSet("coloring_page_" + current.id, url);
+      if (pageId) saveProgressData(pageId, url);
       render();
       updateUndoButton();
     });
@@ -2069,10 +2236,8 @@
     return out;
   }
 
-  function loadImported() {
-    var ids = [];
-    try { ids = JSON.parse(lsGet("custom_pages_index", "[]")) || []; } catch (e) { ids = []; }
-    return ids.map(function (id) {
+  function legacyLoadImported() {
+    return readCustomIndex().map(function (id) {
       var raw = lsGet("custom_page_" + id, "");
       if (!raw) return null;
       var obj = null;
@@ -2080,6 +2245,40 @@
       if (!obj || !obj.src) return null;
       return { id: obj.id || id, title: obj.title || "내 도안", emoji: "🖼️", src: obj.src, ref: obj.refDataUrl || "", custom: true };
     }).filter(function (p) { return !!p; });
+  }
+
+  function pageFromRecord(obj, key) {
+    if (!obj || !obj.src) return null;
+    return { id: obj.id || key, title: obj.title || "내 도안", emoji: "🖼️", src: obj.src, ref: obj.refDataUrl || "", custom: true };
+  }
+
+  function loadImported() {
+    return getDB().then(function (db) {
+      if (!db) return legacyLoadImported();
+      return new Promise(function (resolve) {
+        var found = [];
+        try {
+          var tx = db.transaction("pages", "readonly");
+          var req = tx.objectStore("pages").openCursor();
+          req.onsuccess = function () {
+            var cur = req.result;
+            if (cur) {
+              var p = pageFromRecord(cur.value, cur.key);
+              if (p) found.push({ page: p, at: (cur.value && Number(cur.value.at)) || 0 });
+              cur.continue();
+              return;
+            }
+            found.sort(function (a, b) {
+              if (a.at !== b.at) return a.at - b.at;
+              return String(a.page.id) < String(b.page.id) ? -1 : 1;
+            });
+            resolve(found.map(function (x) { return x.page; }));
+          };
+          req.onerror = function () { resolve(legacyLoadImported()); };
+          tx.onabort = function () { resolve(legacyLoadImported()); };
+        } catch (e) { resolve(legacyLoadImported()); }
+      });
+    });
   }
 
   function drawThumb(canvas, page) {
@@ -2135,9 +2334,10 @@
       resetZoom();
       drawArtLayer();
       buildLineMask();
-      var saved = lsGet("coloring_page_" + p.id, "");
       history = [];
-      return paintColorFromURL(saved).then(function () {
+      return getProgressData(p.id).then(function (saved) {
+        return paintColorFromURL(saved);
+      }).then(function () {
         var url = snapshot();
         history = url ? [url] : [];
         updateUndoButton();
@@ -2213,19 +2413,17 @@
   }
 
   function deletePage(page) {
-    lsDel("custom_page_" + page.id);
-    lsDel("coloring_page_" + page.id);
-    var ids = [];
-    try { ids = JSON.parse(lsGet("custom_pages_index", "[]")) || []; } catch (e) { ids = []; }
-    ids = ids.filter(function (x) { return x !== page.id; });
-    lsSet("custom_pages_index", JSON.stringify(ids));
+    var ids = readCustomIndex().filter(function (x) { return x !== page.id; });
+    writeCustomIndex(ids);
     pages = pages.filter(function (p) { return p.id !== page.id; });
-    if (current && current.id === page.id) {
-      openPage(pages[0].id);
-    }
-    buildGallery();
-    buildMineGrid();
-    toast("도안을 지웠어요");
+    deleteCustomPageData(page.id).then(function () {
+      if (current && current.id === page.id && pages[0]) {
+        openPage(pages[0].id);
+      }
+      buildGallery();
+      buildMineGrid();
+      toast("도안을 지웠어요");
+    });
   }
 
   /* ------------------------------------------------------------ modal */
@@ -3024,42 +3222,46 @@
     $("#fileInput").click();
   });
 
+  var savingPage = false;
   $("#savePageBtn").addEventListener("click", function () {
-    if (!pendingFile || !cropRect) return;
+    if (!pendingFile || !cropRect || savingPage) return;
     var big = makeLineArt(buildCroppedCanvas(), Number($("#sharp").value), SIZE);
     if (!big) { toast("도안을 만들 수 없어요"); return; }
-    var src;
-    try { src = big.toDataURL("image/png"); }
-    catch (e) { toast("도안을 저장하지 못했어요"); return; }
+    var src = encodeImage(big, 0.95);
+    if (!src) { toast("도안을 저장하지 못했어요"); return; }
 
     var refUrl = buildRefDataURL();
     var id = "custom_" + Date.now().toString(36) + Math.floor(Math.random() * 900 + 100).toString(36);
     var title = "내 도안 " + (pages.filter(function (p) { return p.custom; }).length + 1);
     var obj = { id: id, title: title, src: src, refDataUrl: refUrl, at: Date.now() };
-    if (!lsSet("custom_page_" + id, JSON.stringify(obj))) {
-      if (refUrl) {
+    savingPage = true;
+    saveCustomPageData(obj).then(function (ok) {
+      if (!ok && refUrl) {
         obj.refDataUrl = "";
-        if (!lsSet("custom_page_" + id, JSON.stringify(obj))) return;
         refUrl = "";
-        toast("견본은 빼고 저장했어요");
-      } else {
-        return;
+        return saveCustomPageData(obj).then(function (ok2) {
+          if (ok2) toast("견본은 빼고 저장했어요");
+          return ok2;
+        });
       }
-    }
+      return ok;
+    }).then(function (saved) {
+      savingPage = false;
+      if (!saved) { toast("저장 공간이 부족해요"); return; }
 
-    var ids = [];
-    try { ids = JSON.parse(lsGet("custom_pages_index", "[]")) || []; } catch (e) { ids = []; }
-    ids.push(id);
-    lsSet("custom_pages_index", JSON.stringify(ids));
+      var ids = readCustomIndex();
+      if (ids.indexOf(id) < 0) ids.push(id);
+      writeCustomIndex(ids);
 
-    var page = { id: id, title: title, emoji: "🖼️", src: src, ref: refUrl, custom: true };
-    pages.push(page);
-    if (pendingFile.url) URL.revokeObjectURL(pendingFile.url);
-    pendingFile = null;
-    resetAdder();
-    closeModal("adder");
-    buildGallery();
-    openPage(id).then(function () { toast("새 도안을 준비했어요"); });
+      var page = { id: id, title: title, emoji: "🖼️", src: src, ref: refUrl, custom: true };
+      pages.push(page);
+      if (pendingFile.url) URL.revokeObjectURL(pendingFile.url);
+      pendingFile = null;
+      resetAdder();
+      closeModal("adder");
+      buildGallery();
+      openPage(id).then(function () { toast("새 도안을 준비했어요"); });
+    });
   });
 
   /* ---------------------------------------------------------- fitting */
@@ -3097,7 +3299,7 @@
   if (window.visualViewport) window.visualViewport.addEventListener("resize", queueFit);
 
   /* ------------------------------------------------------------- init */
-  pages = builtInPages().concat(loadImported());
+  pages = builtInPages();
   palId = loadPaletteId();
   color = currentPalette().colors[0][0];
   buildPalette();
@@ -3105,10 +3307,13 @@
   fitCanvas();
   updateUndoButton();
 
-  var startId = lsGet("coloring_last_page", "");
-  var startPage = null;
-  for (var pi = 0; pi < pages.length; pi++) if (pages[pi].id === startId) startPage = pages[pi];
-  openPage(startPage ? startPage.id : pages[0].id).then(function () {
+  migrateLegacyStorage().then(loadImported).catch(function () { return []; }).then(function (imported) {
+    pages = builtInPages().concat(imported || []);
+    var startId = lsGet("coloring_last_page", "");
+    var startPage = null;
+    for (var pi = 0; pi < pages.length; pi++) if (pages[pi].id === startId) startPage = pages[pi];
+    return openPage(startPage ? startPage.id : pages[0].id);
+  }).then(function () {
     refitAll();
     setTimeout(refitAll, 120);
     setTimeout(refitAll, 400);
